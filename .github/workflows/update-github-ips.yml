@@ -5,83 +5,89 @@ on:
   schedule:
     - cron: '3 10 * * *'
 
+concurrency:
+  group: update-github-ips
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
 jobs:
   update-github-ips:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore previous github-ips.json
+      # Authenticated (5,000 req/hr instead of 60 per shared runner IP),
+      # fails the job on any HTTP error, and refuses to continue unless the
+      # payload actually looks like /meta. Arrays are sorted so ordering
+      # changes never produce a commit.
+      - name: Fetch and validate GitHub meta
         run: |
-          cp github-ips.json github-ips-prev.json || touch github-ips-prev.json
+          gh api meta > meta.raw.json
+          jq -e 'has("actions") and has("web") and (.actions | length > 0)' meta.raw.json > /dev/null \
+            || { echo "::error::Unexpected /meta payload"; cat meta.raw.json; exit 1; }
+          jq -S 'walk(if type == "array" then sort else . end)' meta.raw.json > github-ips.new.json
 
-      - name: Fetch GitHub IPs
+      - name: Diff against committed copy
+        id: diff
         run: |
-          curl -sSL https://api.github.com/meta | jq . > github-ips.json
+          # Treat a missing or corrupt previous file as empty.
+          jq -e 'has("actions")' github-ips.json > /dev/null 2>&1 \
+            && cp github-ips.json prev.json || echo '{}' > prev.json
 
-      - name: Commit changes if any
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet github-ips.json; then
-            git add github-ips.json
-            git commit -m "Update GitHub IPs"
-            git push
-            echo "CHANGED=true" >> $GITHUB_ENV
-          else
-            echo "CHANGED=false" >> $GITHUB_ENV
+          if cmp -s github-ips.new.json prev.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Print IP diffs by purpose
-        if: env.CHANGED == 'true'
+          {
+            echo "## GitHub /meta changes"
+            echo
+            jq -r --slurpfile old prev.json '
+              . as $new | $old[0] as $o
+              | (keys + ($o | keys) | unique)[] as $k
+              | if ($new[$k] | type) == "array" or ($o[$k] | type) == "array" then
+                  (($new[$k] // []) - ($o[$k] // [])) as $add
+                  | (($o[$k] // []) - ($new[$k] // [])) as $rm
+                  | select(($add | length) + ($rm | length) > 0)
+                  | "### \($k) (+\($add | length) / -\($rm | length))",
+                    ($add[] | "- ➕ `\(.)`"),
+                    ($rm[]  | "- ➖ `\(.)`"),
+                    ""
+                elif $new[$k] != $o[$k] then
+                  "### \($k) (changed)", "```json", ($new[$k] | tojson), "```", ""
+                else empty end
+            ' github-ips.new.json
+          } > summary.md
+
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit
+        if: steps.diff.outputs.changed == 'true'
         run: |
-          cat <<'EOF' > print_ip_diff.sh
-          #!/bin/bash
-          jq -r '
-            to_entries[]
-            | select(.value | type == "array")
-            | .key
-          ' github-ips.json > keys.txt
+          mv github-ips.new.json github-ips.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add github-ips.json
+          git commit -m "Update GitHub IPs"
+          git push
 
-          echo "## GitHub IP Changes by Purpose" > ip-diff-summary.txt
-          for k in $(cat keys.txt); do
-            echo "### $k" >> ip-diff-summary.txt
-            jq -r --arg k "$k" '.[$k][]' github-ips.json | sort > new.txt
-            jq -r --arg k "$k" '.[$k][]' github-ips-prev.json | sort > old.txt
-            comm -13 old.txt new.txt > added.txt
-            comm -23 old.txt new.txt > removed.txt
-            if [ -s added.txt ]; then
-              echo "**Added**:" >> ip-diff-summary.txt
-              cat added.txt | sed 's/^/- /' >> ip-diff-summary.txt
-            fi
-            if [ -s removed.txt ]; then
-              echo "**Removed**:" >> ip-diff-summary.txt
-              cat removed.txt | sed 's/^/- /' >> ip-diff-summary.txt
-            fi
-          done
-          EOF
-          bash print_ip_diff.sh
-
-      - name: Get summary for issue
-        if: env.CHANGED == 'true'
+      - name: Open issue
+        if: steps.diff.outputs.changed == 'true'
         run: |
-          echo "IP_DIFF_SUMMARY<<EOF" >> $GITHUB_ENV
-          cat ip-diff-summary.txt >> $GITHUB_ENV
-          echo "EOF" >> $GITHUB_ENV
-
-      - name: Create issue if IPs updated
-        if: env.CHANGED == 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title: 'GitHub IPs Updated',
-              assignees: ['evanallen13'],
-              body: 'The GitHub IPs have been updated and committed to github-ips.json.\n\n' + process.env.IP_DIFF_SUMMARY
-            })
+          # Issue bodies cap at 65,536 chars; actions ranges can blow past that.
+          {
+            echo "The GitHub IP ranges changed. Full diff: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/$(git rev-parse HEAD)"
+            echo
+            cat summary.md
+          } | head -c 60000 > body.md
+          gh issue create \
+            --title "GitHub IPs updated $(date -u +%F)" \
+            --body-file body.md \
+            --assignee evanallen13
